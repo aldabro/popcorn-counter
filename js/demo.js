@@ -1,9 +1,10 @@
 /*
- * Synthetic popcorn for the demo mode (and for testing the detector).
- * Generates a mono AudioBuffer with kitchen-like background noise
- * (hum, rumble, hiss, faint oil sizzle) and one short noise burst per pop.
+ * A simulated batch for the demo mode: real pops (cut from a recording of
+ * popcorn in a pot) at random times, over synthetic kitchen noise.
  * Pop times follow a slightly right-skewed bell curve, like a real batch.
  */
+
+const SLOT = 0.36; // seconds per pop in demo-pops.wav
 
 function rng(seed) {
   // mulberry32
@@ -26,9 +27,9 @@ function gauss(rand) {
 /**
  * @param {BaseAudioContext} ctx
  * @param {object} o
- * @returns {{buffer: AudioBuffer, popTimes: number[]}}
+ * @returns {Promise<{buffer: AudioBuffer, popTimes: number[]}>}
  */
-export function makeDemoBuffer(ctx, o = {}) {
+export async function makeDemo(ctx, o = {}) {
   const {
     kernels = 160,
     popYield = 0.92,
@@ -40,6 +41,12 @@ export function makeDemoBuffer(ctx, o = {}) {
     noise = 1, // background loudness multiplier
     sizzleRate = 40, // faint oil crackles per second
   } = o;
+
+  const res = await fetch(new URL('../model/demo-pops.wav', import.meta.url));
+  if (!res.ok) throw new Error('the demo sounds did not load');
+  const pops = (await ctx.decodeAudioData(await res.arrayBuffer())).getChannelData(0);
+  const slot = Math.floor(SLOT * ctx.sampleRate);
+  const nPops = Math.round(pops.length / slot);
 
   const rand = rng(seed);
   const fs = ctx.sampleRate;
@@ -81,26 +88,10 @@ export function makeDemoBuffer(ctx, o = {}) {
   popTimes.sort((a, b) => a - b);
 
   for (const t of popTimes) {
-    const amp = Math.pow(10, -1.5 + rand() * 1.2); // ≈ -30 … -6 dBFS
-    const tau = (1.5 + rand() * 3.5) / 1000; // 1.5–5 ms decay
-    const f0 = 1500 + rand() * 4500; // body resonance
-    const r = Math.exp(-Math.PI * 600 / fs);
-    const c1 = 2 * r * Math.cos((2 * Math.PI * f0) / fs);
-    const c2 = -r * r;
-    const len = Math.min(Math.ceil(tau * 7 * fs), n);
-    const i0 = Math.floor(t * fs);
-    let y1 = 0;
-    let y2 = 0;
-    // normalise resonator gain roughly
-    const g0 = (1 - r) * 1.5;
-    for (let j = 0; j < len && i0 + j < n; j++) {
-      const env = Math.exp(-j / (tau * fs));
-      const x = (rand() * 2 - 1) * env;
-      const y = g0 * x + c1 * y1 + c2 * y2;
-      y2 = y1;
-      y1 = y;
-      d[i0 + j] += amp * (0.55 * x + 0.45 * y * 6);
-    }
+    const amp = Math.pow(10, -0.9 + rand() * 0.8); // peaks at about -19 … -3 dBFS
+    const from = Math.floor(rand() * nPops) * slot;
+    const at = Math.floor(t * fs);
+    for (let j = 0; j < slot && at + j < n && from + j < pops.length; j++) d[at + j] += amp * pops[from + j];
   }
 
   // Soft clip so nothing exceeds full scale

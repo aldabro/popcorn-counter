@@ -74,6 +74,14 @@
 
         <p class="estimate" id="estimate" aria-live="polite"></p>
 
+        <div class="field">
+          <label class="check"><input type="checkbox" id="record" /> Record the sound</label>
+          <p class="hint">
+            For improving the detector. You can listen to it and save it as a file when you finish. It includes
+            everything the microphone hears, also people talking.
+          </p>
+        </div>
+
         <div class="actions">
           <button id="start" type="button" class="btn primary big">
             <span aria-hidden="true">🎤</span> Start listening
@@ -81,7 +89,8 @@
           <button id="demo" type="button" class="btn secondary">Try a demo with simulated popcorn</button>
         </div>
         <p class="fine">
-          Start before the first pop. The sound is analysed on your device. Nothing is recorded or uploaded.
+          Start before the first pop. The sound is analysed on your device and never uploaded. It is only recorded if you
+          turn that on.
         </p>
       </section>
 
@@ -99,7 +108,7 @@
 
         <div class="card counter-card">
           <p class="demo-tag" id="demo-tag" hidden>Demo · simulated batch of 25 g butterfly kernels</p>
-          <p class="voice-chip" id="voice-chip" hidden><span aria-hidden="true">🗣️</span> Hearing voices</p>
+          <p class="rec-chip" id="rec-chip" hidden><span aria-hidden="true">●</span> Recording</p>
           <div class="counter">
             <div class="counter-main">
               <span id="count" class="count">0</span>
@@ -154,15 +163,25 @@
 
         <div class="card">
           <h3>Microphone</h3>
-          <div class="meter" id="meter" aria-hidden="true">
-            <div class="meter-fill" id="meter-fill"></div>
-            <div class="meter-floor" id="meter-floor"></div>
-            <div class="meter-threshold" id="meter-threshold"></div>
+          <p class="meter-label">Loudness</p>
+          <div class="meter" aria-hidden="true"><div class="meter-fill" id="meter-fill"></div></div>
+          <p class="meter-label">Sounds like a pop</p>
+          <div class="meter" aria-hidden="true">
+            <div class="meter-fill" id="score-fill"></div>
+            <div class="meter-threshold" id="score-threshold"></div>
           </div>
-          <p class="hint" id="meter-hint">
-            Grey tick: background noise. A sound must jump past the orange tick to count as a pop.
-          </p>
-          <p class="hint" id="voice-hint"></p>
+          <p class="hint" id="meter-hint">Sounds that push the lower bar past the tick are counted.</p>
+        </div>
+
+        <div class="card" id="rec-card" hidden>
+          <h3>Your recording</h3>
+          <audio id="rec-player" controls></audio>
+          <p class="hint" id="rec-info"></p>
+          <div class="actions row">
+            <button id="rec-save" type="button" class="btn primary">Save as file</button>
+            <button id="rec-share" type="button" class="btn secondary" hidden>Share</button>
+            <button id="rec-discard" type="button" class="btn secondary">Discard</button>
+          </div>
         </div>
 
         <div class="actions row">
@@ -178,7 +197,7 @@
         <div class="field">
           <label for="sensitivity">Sensitivity: <output id="sensitivity-out"></output></label>
           <input id="sensitivity" type="range" min="1" max="10" step="1" />
-          <div class="range-labels"><span>Noisy kitchen</span><span>Quiet room / microwave</span></div>
+          <div class="range-labels"><span>Only clear pops</span><span>Faint pops too</span></div>
           <p class="hint">
             Counting without any pops? Lower it. Missing pops? Raise it. Both work while it's listening.
           </p>
@@ -208,13 +227,6 @@
             the busiest part of popping has passed.
           </p>
         </div>
-        <div class="field">
-          <label class="check"><input type="checkbox" id="voice-filter" /> Filter out talking</label>
-          <p class="hint">
-            While people talk, only clear pops are counted. Turn this off if the count stays too low while the app
-            says it hears voices.
-          </p>
-        </div>
         <label class="check"><input type="checkbox" id="sound" /> Beep when it's time to stop</label>
         <label class="check"><input type="checkbox" id="demo-sound" /> Play the demo's popcorn sound out loud</label>
       </details>
@@ -236,39 +248,28 @@
               Put the phone 20–50 cm from the pot, or beside the microwave. Not on the stove or on top of the
               microwave, because it gets hot.
             </li>
-            <li>Start listening before the first pop. It learns the background noise within a second.</li>
+            <li>Start listening before the first pop.</li>
             <li>
-              Steady noise (extractor fan, microwave hum) is filtered out, and so is most talking. Short, sharp sounds
-              still count as pops: cutlery, dishes, chopping, running water, sizzling in another pan. Keep those away
-              from the phone while it's popping.
+              Talking, extractor fans and most kitchen noise are ignored. The hardest sounds are short, sharp knocks
+              right next to the phone, like chopping or clattering dishes, so keep some distance from those.
             </li>
             <li>
-              Watch the microphone meter: pops should jump past the orange tick, background noise should stay below
-              it. Adjust the sensitivity if they don't.
+              Watch the “Sounds like a pop” bar. If pops don't reach the tick, raise the sensitivity. If other sounds
+              do, lower it.
             </li>
             <li>Keep this page open and in front. It keeps the screen awake where the browser allows it.</li>
           </ul>
 
           <h3>How it counts</h3>
           <p>
-            A pop is a very short, sharp burst of sound, only a few milliseconds long. The app filters out
-            low-frequency rumble, keeps track of the background noise level, and counts a pop whenever the sound
-            jumps far above that level within a few milliseconds.
+            A small neural network listens to the sound 200 times per second and rates how much each moment sounds like
+            a pop. It learned this from real popcorn mixed with hours of talking, cutlery, dishes, chopping, running
+            water, fans and other everyday sounds. It runs entirely on your device.
           </p>
           <p>
-            Two pops less than about 10 ms apart count as one. In the busiest seconds of a big batch the count can
-            run a bit low. That's why it doesn't only rely on the percentage.
-          </p>
-          <p>
-            Talking is tricky: every vowel is a stream of tiny clicks from the vocal cords, 100 to 250 per second. The
-            app recognises voices by their pitch. While someone talks, it only counts sounds that look like pops
-            rather than voice clicks: bright and standing out from the voice. Some pops are missed while people talk,
-            and a few voice sounds still get through. Without this filter, someone talking next to the phone can add
-            dozens to hundreds of false pops per minute.
-          </p>
-          <p>
-            Other short, sharp sounds, like cutlery, chopping or water splashing, are physically very similar to a
-            pop. Often they are even sharper. The app can't reliably tell them apart by sound alone.
+            Two pops less than about 35 ms apart count as one, so in the busiest seconds of a big batch the count can
+            run a bit low. Quiet clicks right after a pop are ignored, because they are usually popcorn bouncing off
+            the lid.
           </p>
 
           <h3>When it tells you to stop</h3>

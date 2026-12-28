@@ -13,36 +13,47 @@ Enter how many grams of kernels you're popping, put your phone next to the pot o
   - an S-curve fitted to the pops so far says about 97% of the batch has popped. This doesn't depend on knowing the kernel count or catching every pop.
 
   "After the peak" is judged from the S-curve fit over all pops, not from a few seconds of rate data. That way a random cluster among the first sparse pops, or a few false detections, can't set off the alarm early.
-- a **talking filter**, so people chatting in the kitchen don't get counted as pops
+- **detection by a small neural network**, trained to tell pops from talking, dishes, cutlery, running water and fans
 - a history of previous batches, stored only in your browser
 
-There's also a **demo** with simulated popcorn, so you can try it without a stove.
+There's also a **demo** with a simulated batch made of real pops, so you can try it without a stove.
 
-Everything runs locally in the browser. Audio is never recorded or uploaded.
+You can also **record the sound** of a batch and save it as a WAV file, to collect training data for the detector.
+
+Everything runs locally in the browser. Audio is never uploaded, and only recorded if you turn that on.
 
 ## How the detection works
 
-[`js/pop-worklet.js`](js/pop-worklet.js) runs on the audio thread as an AudioWorklet:
+Everything is in [`js/detector.js`](js/detector.js), about 400 lines of plain JavaScript that run on the audio thread:
 
-1. A 4th-order 1.5 kHz high-pass filter removes hum and rumble from the stove, extractor fan and microwave.
-2. Energy is measured in 1.5 ms frames.
-3. The background noise level is tracked as the 20th percentile of the last 1.5 s.
-4. A sound is a pop candidate when a frame is far enough above the noise level (set by the sensitivity setting) **and** rose sharply compared with the 3–8 ms before it. A 12 ms dead time stops one pop from counting twice.
-5. **Talking filter.** Voiced speech is a stream of tiny clicks from the vocal cords (100–250 per second), and each one looks like a small pop. A voice detector tracks pitch (YIN, 70–400 Hz) on the 200–900 Hz band, above the rumble of gas burners and extractor fans. While someone is talking, a candidate only counts if it is bright (its level above 4 kHz is at most 9 dB below its level above 1.5 kHz; voices have little energy up there) and at least 3 dB above the sound right before and after it, or else at least 12 dB above it. Because of this, pops are reported about a quarter of a second late. The filter can be turned off in the settings.
+1. The microphone signal is resampled to 16 kHz.
+2. Every 5 ms, a spectrum with 40 mel bands is computed, and each band's slowly changing background level is subtracted. Hum, fans and the microphone's volume mostly drop out here.
+3. A small convolutional network (21,733 weights, 57 KB) rates how much each 5 ms step sounds like a pop. It looks about 160 ms into the past and the future, so pops are reported about 0.2 s late.
+4. Peaks in that rating above the threshold count as pops. Two pops within 35 ms count as one.
+
+### How it was trained
+
+Two recordings, popcorn in a pot and in a microwave, contain only popping. [`ml/extract_pops.py`](ml/extract_pops.py) cuts out 142 clean single pops. [`ml/synth.py`](ml/synth.py) then mixes endless new four-second scenes from them: pops at random times, volumes, pitches and room echoes, over real recordings of kitchens, everyday noise and speech. Part of the scenes use untouched stretches of the two recordings. Quiet clicks after a pop, usually popcorn bouncing off the lid, are deliberately not labelled as pops.
 
 ### How well it works
 
-Tested offline with the real detector code in Chrome:
+Tested with the real browser code on 110 simulated one-minute scenes: 60 batches of popcorn and 50 scenes without any. The background sounds come from people, kitchens and clips that were not used in training. The pops do come from the two training recordings, see below.
 
-- **Real popcorn:** 16 recordings of stovetop and microwave popcorn from [Freesound](https://freesound.org). With no talking, the talking filter keeps 96% of the pops counted without it.
-- **Talking** (real recordings and synthetic voices in English and German), 20 dB above a quiet background: false pops fell from 81 to 18 per minute on average.
-- **Talking over gas-burner rumble, extractor fans or kitchen noise:** false pops fell from 157–222 to 21–23 per minute.
-- **Real popcorn with non-stop loud talking:** false counts fell from 20% to 11% of the real pops, and about 7% of real pops were lost.
-- **Synthetic popcorn:** about 90% of pops caught, with no false positives.
+| | v0.1 (hand-written rules) | Now |
+|---|---|---|
+| Pops found | 79–93% | 90–96% |
+| Counted pops that are real | 30–38% | 84–88% |
+| Total count compared with the truth | 2.5–2.6× | 1.03–1.14× |
+| False pops per minute without popcorn | 158 | 5 |
+| Stop alarm went off during a batch | 39 of 60 | 60 of 60 |
+| … with more than 15% still to pop | 4 | 1 |
+| Stop alarm without any popcorn | 14 of 50 | 0 of 50 |
 
-In an end-to-end test, someone talked for 12 seconds before the popcorn started. Without the filter, those false pops looked like a finished batch and set off the stop alarm after 21 seconds. With the filter, the alarm came near the true end of popping.
+Hardest are clattering dishes and cutlery (18 false pops per minute), chopping and drawers (8), and an extractor hood over a burner (9).
 
-**Not filtered:** short, sharp kitchen sounds like cutlery, dishes, chopping, running water or sizzling in another pan. They are physically very similar to pops, and often even sharper and brighter. In tests no sound feature could separate them from real pops without also losing many pops. Keep such noise away from the phone while it's popping.
+**A pot or microwave it has never heard** is harder. To estimate that, two extra models were trained on only one of the recordings and tested with pops from the other. Trained on the pot, a model found 79% of the microwave pops. Trained on the microwave, it found 51% of the pot pops. The published model learned from both, but in another kitchen it may miss some pops. In that case, raise the sensitivity. The stop alarm doesn't depend on catching every pop.
+
+On the full original recordings there is no exact count to compare with, only a rule-based estimate: 202 of 209 estimated pops were found in the pot recording (260 counted in total) and 132 of 141 in the microwave recording (177 counted).
 
 ## Numbers used
 
@@ -60,6 +71,29 @@ python -m http.server 8000
 ```
 
 There's no build step and there are no dependencies.
+
+## Training the model yourself
+
+You need Python 3.10+, [ffmpeg](https://ffmpeg.org) and, for the tests, [Node.js](https://nodejs.org). Put the recordings and datasets in place as described in [`data/README.md`](data/README.md), then:
+
+```sh
+pip install -r requirements.txt
+python ml/extract_pops.py        # cut single pops out of the recordings
+python -I ml/prepare_noise.py    # convert the noise and speech datasets
+python ml/train.py               # needs no graphics card
+python ml/export.py              # writes model/pop-model.json
+```
+
+Tests:
+
+```sh
+python tests/parity_reference.py && node tests/parity.mjs   # JavaScript and Python agree
+python ml/make_tests.py                                     # build the test scenes
+node tests/evaluate.mjs final model/pop-model.json && node tests/report.mjs final
+node tests/recordings.mjs                                   # the two full recordings
+```
+
+To make it better, the most useful thing is more recordings of popcorn in other pots, microwaves and rooms, with as little other noise as possible. Turn on **Record the sound** in the app, enter the grams (they end up in the file name), save the file to `data/raw/` and add it to `SOURCES` in `ml/extract_pops.py`.
 
 ## Hosting on GitHub Pages
 

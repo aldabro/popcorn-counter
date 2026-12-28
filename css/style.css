@@ -521,18 +521,6 @@ input[type='range'] {
   border-radius: 999px;
   padding: 3px 10px;
 }
-.voice-chip {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  margin: 0;
-  font-size: 0.8rem;
-  font-weight: 600;
-  color: var(--text-secondary);
-  background: var(--surface-2);
-  border-radius: 999px;
-  padding: 3px 10px;
-}
 .counter {
   display: flex;
   justify-content: space-between;
@@ -709,7 +697,6 @@ input[type='range'] {
 .meter-fill.hot {
   background: var(--meter-hot);
 }
-.meter-floor,
 .meter-threshold {
   position: absolute;
   top: 0;
@@ -717,9 +704,6 @@ input[type='range'] {
   width: 3px;
   margin-left: -1.5px;
   border-radius: 2px;
-}
-.meter-floor {
-  background: var(--text-muted);
 }
 .meter-threshold {
   background: var(--accent);
@@ -771,4 +755,29 @@ input[type='range'] {
   text-align: center;
   font-size: 0.85rem;
   color: var(--text-muted);
+}
+
+.meter-label {
+  margin: 12px 0 4px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+/* ── Recording ── */
+.rec-chip {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--critical);
+  background: var(--critical-soft);
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+#rec-player {
+  display: block;
+  width: 100%;
+  margin: 8px 0;
 }

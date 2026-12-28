@@ -1,6 +1,8 @@
 import { Session, MIN_FIT_POPS } from './stats.js';
 import { RateChart, fmtTime } from './chart.js';
-import { makeDemoBuffer } from './demo.js';
+import { makeDemo } from './demo.js';
+import { loadModel } from './detector.js';
+import { Recording, MAX_MINUTES } from './recorder.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -13,10 +15,11 @@ const BAG_KERNEL_SHARE = 0.7;
 // Demo batch
 const DEMO_GRAMS = 25;
 const DEMO_KERNELS = Math.round(DEMO_GRAMS * KPG.butterfly);
-// Sensitivity 1…10 → dB above the noise floor a pop must reach
-const SENS_DB = [22, 19, 16.5, 14, 12, 10, 8.5, 7, 6, 5];
+// Sensitivity 1…10 → how sure the model must be (0–1) that a sound is a pop.
+// 5 uses the model's own best threshold.
+const SENS_STEP = 0.7; // per step, on the logit scale
 
-const SETTINGS_KEY = 'popcorn-counter:settings';
+const SETTINGS_KEY = 'popcorn-counter:settings:v2';
 const HISTORY_KEY = 'popcorn-counter:history';
 
 /* ───────────── Storage (best effort) ───────────── */
@@ -42,12 +45,12 @@ const DEFAULTS = {
   form: 'loose',
   variety: 'butterfly',
   kpg: 6.5,
-  sensitivity: 6,
+  sensitivity: 5,
   alertPct: 85,
   gapSec: 2.5,
   sound: true,
   demoSound: true,
-  voiceFilter: true,
+  record: false,
 };
 const settings = { ...DEFAULTS, ...load(SETTINGS_KEY, {}) };
 const saveSettings = () => store(SETTINGS_KEY, settings);
@@ -69,13 +72,24 @@ function estimatedKernels() {
   return Math.round(g * share * kernelsPerGram());
 }
 
-function detectorParams() {
-  const th = SENS_DB[Math.min(10, Math.max(1, settings.sensitivity)) - 1];
-  return {
-    thresholdDb: th,
-    riseDb: Math.min(9, Math.max(5, th * 0.8)),
-    voiceFilter: settings.voiceFilter,
-  };
+function threshold(model) {
+  const logit = Math.log(model.threshold / (1 - model.threshold)) - (settings.sensitivity - 5) * SENS_STEP;
+  return 1 / (1 + Math.exp(-logit));
+}
+
+let modelPromise = null;
+function getModel() {
+  modelPromise ??= fetch(new URL('../model/pop-model.json', import.meta.url))
+    .then((r) => {
+      if (!r.ok) throw new Error('the detection model did not load');
+      return r.json();
+    })
+    .then(loadModel)
+    .catch((err) => {
+      modelPromise = null; // try again next time
+      throw err;
+    });
+  return modelPromise;
 }
 
 /* ───────────── Setup form ───────────── */
@@ -104,8 +118,8 @@ const el = {
   popLayer: $('pop-layer'),
   demoTag: $('demo-tag'),
   meterFill: $('meter-fill'),
-  meterFloor: $('meter-floor'),
-  meterThreshold: $('meter-threshold'),
+  scoreFill: $('score-fill'),
+  scoreThreshold: $('score-threshold'),
   meterHint: $('meter-hint'),
   finish: $('finish'),
   reset: $('reset'),
@@ -116,8 +130,14 @@ const el = {
   gapSec: $('gap-sec'),
   sound: $('sound'),
   demoSound: $('demo-sound'),
-  voiceFilter: $('voice-filter'),
-  voiceChip: $('voice-chip'),
+  record: $('record'),
+  recChip: $('rec-chip'),
+  recCard: $('rec-card'),
+  recInfo: $('rec-info'),
+  recPlayer: $('rec-player'),
+  recSave: $('rec-save'),
+  recShare: $('rec-share'),
+  recDiscard: $('rec-discard'),
   historyCard: $('history-card'),
   history: $('history'),
   clearHistory: $('clear-history'),
@@ -157,7 +177,7 @@ function initForm() {
   el.gapSec.value = String(settings.gapSec);
   el.sound.checked = settings.sound;
   el.demoSound.checked = settings.demoSound;
-  el.voiceFilter.checked = settings.voiceFilter;
+  el.record.checked = settings.record;
   renderSensitivity();
   renderEstimate();
 
@@ -195,13 +215,7 @@ function initForm() {
     settings.sensitivity = parseInt(el.sensitivity.value, 10);
     saveSettings();
     renderSensitivity();
-    if (audio) audio.node.port.postMessage({ type: 'params', ...detectorParams() });
-  });
-  el.voiceFilter.addEventListener('change', () => {
-    settings.voiceFilter = el.voiceFilter.checked;
-    saveSettings();
-    if (audio) audio.node.port.postMessage({ type: 'params', ...detectorParams() });
-    renderSlow();
+    if (audio) audio.node.port.postMessage({ type: 'threshold', value: threshold(audio.model) });
   });
   el.alertPct.addEventListener('change', () => {
     settings.alertPct = parseFloat(el.alertPct.value);
@@ -214,6 +228,10 @@ function initForm() {
   });
   el.sound.addEventListener('change', () => {
     settings.sound = el.sound.checked;
+    saveSettings();
+  });
+  el.record.addEventListener('change', () => {
+    settings.record = el.record.checked;
     saveSettings();
   });
   el.demoSound.addEventListener('change', () => {
@@ -261,14 +279,14 @@ function checkSupport() {
 
 let audio = null; // { ctx, node, src, stream, gain, kind }
 let session = null;
+let recording = null; // Recording of the current or last batch, if turned on
 let t0 = 0; // AudioContext time at which the session started
 let state = 'setup'; // setup | running | finished
 let finalNow = 0;
 let meter = null;
 let shownLevel = -120;
+let shownScore = 0;
 let silentSince = null;
-let ignoredVoice = 0; // sounds the detector ignored as talking, this session
-let voiceSeenAt = -Infinity; // session time when a voice was last heard
 let countShown = -1;
 let alarm = { started: false, acked: false, timer: null };
 let wakeLock = null;
@@ -305,14 +323,18 @@ async function start(kind) {
       });
     }
 
-    await ctx.audioWorklet.addModule(new URL('./pop-worklet.js', import.meta.url));
-    await resumed;
+    const [model] = await Promise.all([
+      getModel(),
+      ctx.audioWorklet.addModule(new URL('./worklet.js', import.meta.url)),
+      resumed,
+    ]);
 
+    const record = kind === 'mic' && settings.record;
     const node = new AudioWorkletNode(ctx, 'pop-detector', {
       numberOfInputs: 1,
       numberOfOutputs: 1,
       outputChannelCount: [1],
-      processorOptions: detectorParams(),
+      processorOptions: { model, threshold: threshold(model), record },
     });
     node.connect(ctx.destination); // outputs silence; keeps the node running everywhere
 
@@ -324,7 +346,7 @@ async function start(kind) {
       src.connect(node);
       kernels = estimatedKernels();
     } else {
-      const { buffer } = makeDemoBuffer(ctx, {
+      const { buffer } = await makeDemo(ctx, {
         kernels: DEMO_KERNELS,
         seed: (Math.random() * 1e9) | 0,
       });
@@ -342,7 +364,9 @@ async function start(kind) {
     }
 
     node.port.onmessage = onWorkletMessage;
-    audio = { ctx, node, src, stream, gain, kind };
+    audio = { ctx, node, src, stream, gain, kind, model };
+    recording = record ? new Recording(ctx.sampleRate) : null;
+    el.recChip.hidden = !record;
     beginSession(kernels, kind === 'demo');
   } catch (err) {
     if (stream) stream.getTracks().forEach((t) => t.stop());
@@ -370,8 +394,6 @@ function beginSession(kernels, demo) {
   resetAlarm();
   countShown = -1;
   silentSince = null;
-  ignoredVoice = 0;
-  voiceSeenAt = -Infinity;
 
   el.setup.hidden = true;
   el.live.hidden = false;
@@ -400,11 +422,11 @@ function onWorkletMessage(e) {
     if (t < 0) return;
     session.add(t);
     popEffect();
-  } else if (m.type === 'ignored') {
-    if (state === 'running' && m.t - t0 >= 0) ignoredVoice++;
+  } else if (m.type === 'audio') {
+    if (recording && !recording.add(m.chunk)) el.recChip.hidden = true;
   } else if (m.type === 'meter') {
     meter = m;
-    if (m.voice) voiceSeenAt = m.t - t0;
+    shownScore = Math.max(m.score, shownScore);
   }
 }
 
@@ -412,8 +434,6 @@ function resetCount() {
   if (state !== 'running') return;
   session = new Session({ kernels: session.kernels, demo: session.demo });
   t0 = audio.ctx.currentTime;
-  ignoredVoice = 0;
-  voiceSeenAt = -Infinity;
   resetAlarm();
   renderSlow();
 }
@@ -431,10 +451,11 @@ function finish() {
 
   el.finish.hidden = el.reset.hidden = true;
   el.again.hidden = false;
-  el.meterFill.style.width = '0%';
+  el.meterFill.style.width = el.scoreFill.style.width = '0%';
   renderFast();
   renderFinished();
   if (!session.demo && session.count > 0) saveToHistory();
+  showRecording();
 }
 
 function teardownAudio() {
@@ -453,6 +474,7 @@ function teardownAudio() {
 }
 
 function newBatch() {
+  if (!dropRecording()) return;
   state = 'setup';
   session = null;
   el.live.hidden = true;
@@ -460,6 +482,68 @@ function newBatch() {
   renderEstimate();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
+
+/* ───────────── Recording ───────────── */
+
+function recordingFile() {
+  const d = new Date(recording.startedAt);
+  const two = (n) => String(n).padStart(2, '0');
+  const parts = [
+    'popcorn',
+    `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`,
+    `${two(d.getHours())}-${two(d.getMinutes())}`,
+  ];
+  const g = parseFloat(settings.grams);
+  if (g > 0) parts.push(`${g}g`, settings.form === 'bag' ? 'microwave-bag' : 'kernels');
+  parts.push(`${session.count}-counted`);
+  return recording.toFile(`${parts.join('_')}.wav`);
+}
+
+function showRecording() {
+  el.recChip.hidden = true;
+  if (!recording || !recording.samples) return;
+  recording.startedAt = Date.now() - recording.seconds * 1000;
+  const file = recordingFile();
+  recording.file = file;
+  el.recPlayer.src = URL.createObjectURL(file);
+  const full = recording.seconds >= MAX_MINUTES * 60 ? ` It stopped at the limit of ${MAX_MINUTES} minutes.` : '';
+  el.recInfo.textContent = `${fmtTime(recording.seconds)} min, ${(file.size / 1e6).toFixed(1)} MB. It exists only in this tab until you save it.${full}`;
+  el.recShare.hidden = !(navigator.canShare && navigator.canShare({ files: [file] }));
+  el.recCard.hidden = false;
+}
+
+function saveRecording() {
+  const a = document.createElement('a');
+  a.href = el.recPlayer.src;
+  a.download = recording.file.name;
+  a.click();
+  recording.saved = true;
+}
+
+async function shareRecording() {
+  try {
+    await navigator.share({ files: [recording.file] });
+    recording.saved = true;
+  } catch {
+    /* cancelled */
+  }
+}
+
+/** Forget the recording. Asks first if it hasn't been saved. */
+function dropRecording() {
+  if (recording && recording.file && !recording.saved && !window.confirm('Discard the recording without saving it?')) {
+    return false;
+  }
+  if (el.recPlayer.src) URL.revokeObjectURL(el.recPlayer.src);
+  el.recPlayer.removeAttribute('src');
+  el.recCard.hidden = true;
+  recording = null;
+  return true;
+}
+
+window.addEventListener('beforeunload', (e) => {
+  if (recording && recording.samples && !recording.saved) e.preventDefault();
+});
 
 /* ───────────── Wake lock ───────────── */
 
@@ -513,8 +597,8 @@ function ring() {
   }
   if (!settings.sound || !audio) return;
   const { ctx, node } = audio;
-  node.port.postMessage({ type: 'mute', seconds: 1.4 }); // don't count our own beeps
   const t = ctx.currentTime + 0.05;
+  node.port.postMessage({ type: 'mute', from: t - 0.05, to: t + 1.3 }); // don't count our own beeps
   for (let i = 0; i < 3; i++) {
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
@@ -565,11 +649,12 @@ function renderFast() {
   if (meter && state === 'running') {
     const pos = (db) => Math.min(100, Math.max(0, ((db + 90) / 90) * 100));
     shownLevel = Math.max(meter.level, shownLevel - 2.5);
-    const hot = meter.level >= meter.floor + meter.threshold;
+    shownScore *= 0.93;
+    const th = threshold(audio.model);
     el.meterFill.style.width = `${pos(shownLevel)}%`;
-    el.meterFill.classList.toggle('hot', hot);
-    el.meterFloor.style.left = `${pos(meter.floor)}%`;
-    el.meterThreshold.style.left = `${pos(meter.floor + meter.threshold)}%`;
+    el.scoreFill.style.width = `${shownScore * 100}%`;
+    el.scoreFill.classList.toggle('hot', shownScore >= th);
+    el.scoreThreshold.style.left = `${th * 100}%`;
   }
 }
 
@@ -657,31 +742,15 @@ function renderSlow() {
 
   // Microphone hint
   if (state === 'running' && meter) {
-    if (meter.level < -100) silentSince = silentSince === null ? t : silentSince;
+    if (meter.level < -95) silentSince = silentSince === null ? t : silentSince;
     else silentSince = null;
     setText(
       'meter-hint',
       silentSince !== null && t - silentSince > 3
         ? 'No sound is reaching the microphone. Is the right microphone selected, or is it muted?'
-        : 'Grey tick: background noise. A sound must jump past the orange tick to count as a pop.',
+        : 'Sounds that push the lower bar past the tick are counted.',
     );
   }
-
-  // Voice filter feedback
-  // held for 2 s so it doesn't flicker in the short pauses between phrases
-  const talking = state === 'running' && settings.voiceFilter && t - voiceSeenAt < 2;
-  el.voiceChip.hidden = !talking;
-  const ignored = ignoredVoice
-    ? `${ignoredVoice.toLocaleString()} voice ${ignoredVoice === 1 ? 'sound' : 'sounds'} ignored so far.`
-    : 'Nothing ignored so far.';
-  setText(
-    'voice-hint',
-    !settings.voiceFilter
-      ? 'Talking filter is off: voices can be counted as pops.'
-      : talking
-        ? `🗣️ Hearing voices: only clear pops count while people talk. ${ignored}`
-        : `🗣️ Talking filter is on. ${ignored}`,
-  );
 
   const markers = session.alarmAt !== null ? [{ t: session.alarmAt, label: 'alarm' }] : [];
   chart.update(session.pops, t, markers);
@@ -763,6 +832,7 @@ function renderHistory() {
 initForm();
 checkSupport();
 renderHistory();
+getModel().catch(() => {}); // have it ready before the first click
 
 el.start.addEventListener('click', () => start('mic'));
 el.demo.addEventListener('click', () => start('demo'));
@@ -770,6 +840,9 @@ el.finish.addEventListener('click', finish);
 el.reset.addEventListener('click', resetCount);
 el.again.addEventListener('click', newBatch);
 el.ack.addEventListener('click', ackAlarm);
+el.recSave.addEventListener('click', saveRecording);
+el.recShare.addEventListener('click', shareRecording);
+el.recDiscard.addEventListener('click', dropRecording);
 el.clearHistory.addEventListener('click', () => {
   store(HISTORY_KEY, []);
   renderHistory();
